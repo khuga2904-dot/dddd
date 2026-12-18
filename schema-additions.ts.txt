@@ -1,0 +1,68 @@
+// ===== ADD to convex/schema.ts =====
+// conversations: add optional fields
+    needsHuman: v.optional(v.boolean()),
+    handoffReason: v.optional(v.string()),
+    handoffSummary: v.optional(v.string()),
+    handoffAt: v.optional(v.number()),
+    botPaused: v.optional(v.boolean()),
+// conversations: add index
+    .index("by_user_human", ["userId", "needsHuman"])
+
+// messages: add optional fields
+    kind: v.optional(v.union(v.literal("text"), v.literal("image"), v.literal("sticker"), v.literal("audio"), v.literal("video"), v.literal("file"), v.literal("location"))),
+    mediaRef: v.optional(v.string()), // LINE message id or FB attachment url (for reading the image with the shop's AI)
+
+// new tables
+  botSettings: defineTable({
+    userId: v.id("users"),
+    shopName: v.optional(v.string()),
+    ending: v.optional(v.union(v.literal("ค่ะ"), v.literal("ครับ"))),
+    openHour: v.optional(v.number()),
+    closeHour: v.optional(v.number()),
+    openDays: v.optional(v.array(v.number())),
+    replyTime: v.optional(v.string()),
+    readImages: v.optional(v.boolean()),
+    updatedAt: v.number(),
+  }).index("by_user", ["userId"]),
+
+  bookingRequests: defineTable({
+    userId: v.id("users"),
+    conversationId: v.id("conversations"),
+    channel: v.union(v.literal("line"), v.literal("facebook")),
+    service: v.string(),
+    date: v.string(),
+    time: v.string(),
+    name: v.string(),
+    address: v.string(),
+    phone: v.optional(v.string()),
+    note: v.optional(v.string()),
+    status: v.union(v.literal("new"), v.literal("confirmed"), v.literal("declined")),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  }).index("by_user", ["userId", "createdAt"]).index("by_user_status", ["userId", "status"]),
+
+  // Company data split out of companies.state: one row per item of each list, plus one "_" row per other key.
+  companyData: defineTable({
+    userId: v.id("users"),
+    coll: v.string(),
+    key: v.string(),
+    json: v.string(),
+    updatedAt: v.number(),
+  }).index("by_user", ["userId"]).index("by_user_coll_key", ["userId", "coll", "key"]),
+
+  subscriptions: defineTable({
+    userId: v.id("users"),
+    plan: v.union(v.literal("trial"), v.literal("starter"), v.literal("business"), v.literal("pro")),
+    cycle: v.union(v.literal("monthly"), v.literal("yearly")),
+    trialEndsAt: v.number(),
+    periodKey: v.string(),
+    usedActions: v.number(),
+    topupActions: v.number(),
+    overageActions: v.number(),
+    allowOverage: v.boolean(),
+    spendCapBaht: v.optional(v.number()),
+    alerted80: v.boolean(),
+    topupRequestedAt: v.optional(v.number()),
+    setBy: v.optional(v.string()),
+    updatedAt: v.number(),
+  }).index("by_user", ["userId"]),

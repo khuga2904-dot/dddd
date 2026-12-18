@@ -1,0 +1,132 @@
+// ===== replaces draftFor in convex/connect.ts =====
+type Draft = { text: string; handoff?: { reason: string; summary: string }; booking?: import("./lib/botBrain").Booking }
+
+async function draftFor(ctx: ActionCtx, userId: Id<"users">, conv: Doc<"conversations">): Promise<Draft> {
+  const ai = await loadAi(ctx, userId)
+  if (!ai) throw new AiError("ยังไม่ได้ตั้งค่า AI ไปที่ เชื่อมต่อ > AI ภายนอก")
+  const msgs = await ctx.runQuery(internal.integrations._recentMessages, { conversationId: conv._id, limit: 16 })
+  const turns = toTurns(msgs)
+  if (!turns.length || turns[turns.length - 1].role !== "user") throw new AiError("ยังไม่มีข้อความใหม่จากลูกค้าให้ตอบ")
+  const bc = await ctx.runQuery(internal.bot._botContext, { userId })
+  const now = Date.now()
+  const settings = bc.settings as BotSettings
+  const system = buildSystemPrompt({ settings, shopInfo: ai.shopInfo, systemData: buildSystemData(bc.state, now, settings, bc.held), nowMs: now })
+  await useAction(ctx, userId)
+  const raw = (await callAi({ ...ai, system, turns, maxTokens: 500 })).slice(0, 3000)
+  const parsed = parseControlTags(raw)
+  if (!parsed.clean) parsed.clean = `ขอบคุณที่ทักมานะ${softEnd(settings.ending)} แอดมินจะตอบกลับให้เร็วที่สุด${settings.ending ?? "ค่ะ"}`
+  return { text: parsed.clean.slice(0, 2000), handoff: parsed.handoff, booking: parsed.booking }
+}
+
+/** Reads one customer image with the shop's own AI (only when the shop turned it on). Returns a short description or null. */
+async function describeImage(ctx: ActionCtx, userId: Id<"users">, conv: Doc<"conversations">, mediaRef: string): Promise<string | null> {
+  const ai = await loadAi(ctx, userId)
+  if (!ai) return null
+  let bytes: ArrayBuffer
+  let mime = "image/jpeg"
+  if (conv.channel === "line") {
+    const ch = await ctx.runQuery(internal.integrations._getChannel, { userId, kind: "line" })
+    if (!ch) return null
+    const r = await fetch(`https://api-data.line.me/v2/bot/message/${encodeURIComponent(mediaRef)}/content`, { headers: { Authorization: `Bearer ${await decryptSecret(ch.tokenEnc)}` } })
+    if (!r.ok) return null
+    mime = r.headers.get("content-type") || mime
+    bytes = await r.arrayBuffer()
+  } else {
+    if (!/^https:\/\/[^/]*(fbcdn\.net|fbsbx\.com|facebook\.com)\//.test(mediaRef)) return null
+    const r = await fetch(mediaRef)
+    if (!r.ok) return null
+    mime = r.headers.get("content-type") || mime
+    bytes = await r.arrayBuffer()
+  }
+  if (bytes.byteLength > 4_000_000 || !mime.startsWith("image/")) return null
+  await useAction(ctx, userId)
+  const text = await callAi({
+    ...ai,
+    system: "อธิบายรูปที่ลูกค้าส่งมาให้ร้านบริการเป็นภาษาไทย 1–2 ประโยค เน้นสิ่งที่เกี่ยวกับงานบริการ (เช่น รุ่นแอร์ อาการเสีย สถานที่) ห้ามเดาข้อมูลส่วนตัว",
+    turns: [{ role: "user", text: "รูปนี้คืออะไร", image: { mime, base64: toBase64(bytes) } }],
+    maxTokens: 200,
+  })
+  return text.slice(0, 400)
+}
+
+function toBase64(buf: ArrayBuffer): string {
+  const b = new Uint8Array(buf)
+  let s = ""
+  for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000))
+  return btoa(s)
+}
+
+// ===== replaces the tail of afterInbound (from `if (!ch.autoReply) return` to end of handler) =====
+    // Customer asked for a person: flag it and stop the bot for this chat, even when auto-reply is off.
+    const last = (await ctx.runQuery(internal.integrations._recentMessages, { conversationId: conv._id, limit: 1 }))[0]
+    if (last && last.dir === "in" && (last.kind ?? "text") === "text" && wantsHuman(last.text)) {
+      await ctx.runMutation(internal.bot._flagHuman, { conversationId: conv._id, reason: "ลูกค้าขอคุยกับคน", summary: last.text.slice(0, 300), pauseBot: true })
+      if (ch.autoReply && !conv.botPaused) {
+        const bc = await ctx.runQuery(internal.bot._botContext, { userId: conv.userId })
+        const end = (bc.settings as BotSettings).ending ?? "ค่ะ"
+        await sendAi(ctx, conv, `ได้เลย${end} ส่งต่อให้แอดมินแล้วนะ${softEnd(end)} รอสักครู่นะ${softEnd(end)}`)
+      }
+      return
+    }
+    // Non-text: images may be read with the shop's AI; the rest get a short reply and go to a person.
+    if (last && last.dir === "in" && last.kind && last.kind !== "text") {
+      const bc = await ctx.runQuery(internal.bot._botContext, { userId: conv.userId })
+      const settings = bc.settings as BotSettings
+      if (last.kind === "image" && last.mediaRef && settings.readImages) {
+        try {
+          const seen = await describeImage(ctx, conv.userId, conv, last.mediaRef)
+          if (seen) await ctx.runMutation(internal.integrations._setMessageText, { messageId: last._id, text: `[รูปภาพ] ${seen}` })
+          // fall through to a normal AI reply that can use the description
+        } catch {
+          /* over quota or AI error: treat as an unread image */
+        }
+      }
+      const fresh = (await ctx.runQuery(internal.integrations._recentMessages, { conversationId: conv._id, limit: 1 }))[0]
+      if (!fresh || fresh.text.startsWith("[รูปภาพ] ") === false) {
+        const m = mediaReply(last.kind as MediaKind, settings.ending ?? "ค่ะ")
+        if (m.needsHuman) await ctx.runMutation(internal.bot._flagHuman, { conversationId: conv._id, reason: `ลูกค้าส่ง${describeKind(last.kind)}`, pauseBot: false })
+        if (ch.autoReply && !conv.botPaused) await sendAi(ctx, conv, m.text)
+        return
+      }
+    }
+    if (!ch.autoReply || conv.botPaused) return
+    let d: Draft
+    try {
+      d = await draftFor(ctx, conv.userId, conv)
+    } catch (e) {
+      // No AI key, over quota or AI error: leave it for a person and say why in the inbox.
+      await ctx.runMutation(internal.bot._flagHuman, { conversationId: conv._id, reason: `บอทตอบไม่ได้: ${errText(e)}`.slice(0, 120), pauseBot: false })
+      return
+    }
+    await sendAi(ctx, conv, d.text)
+    if (d.booking) await ctx.runMutation(internal.bot._addBooking, { conversationId: conv._id, ...d.booking })
+    if (d.handoff) await ctx.runMutation(internal.bot._flagHuman, { conversationId: conv._id, reason: d.handoff.reason, summary: d.handoff.summary, pauseBot: true })
+  },
+})
+
+function describeKind(k: string) {
+  return ({ image: "รูป", sticker: "สติกเกอร์", audio: "ข้อความเสียง", video: "วิดีโอ", file: "ไฟล์", location: "ตำแหน่ง" } as Record<string, string>)[k] ?? "ไฟล์"
+}
+
+async function sendAi(ctx: ActionCtx, conv: Doc<"conversations">, text: string) {
+  try {
+    await deliver(ctx, conv, text)
+    await ctx.runMutation(internal.integrations._addOutbound, { userId: conv.userId, conversationId: conv._id, text, by: "ai", status: "sent" })
+  } catch (e) {
+    await ctx.runMutation(internal.integrations._addOutbound, { userId: conv.userId, conversationId: conv._id, text, by: "ai", status: "failed", error: errText(e) })
+  }
+}
+
+// ===== integrations.ts: add =====
+export const _setMessageText = internalMutation({
+  args: { messageId: v.id("messages"), text: v.string() },
+  handler: async (ctx, { messageId, text }) => {
+    await ctx.db.patch(messageId, { text: text.slice(0, 4000) })
+  },
+})
+
+// ===== aiProviders.ts: ChatTurn gets optional image; each provider maps it =====
+// type ChatTurn = { role: "user" | "assistant"; text: string; image?: { mime: string; base64: string } }
+// openai:    content: t.image ? [{type:"text",text:t.text},{type:"image_url",image_url:{url:`data:${t.image.mime};base64,${t.image.base64}`}}] : t.text
+// anthropic: content: t.image ? [{type:"image",source:{type:"base64",media_type:t.image.mime,data:t.image.base64}},{type:"text",text:t.text}] : t.text
+// gemini:    parts: t.image ? [{inline_data:{mime_type:t.image.mime,data:t.image.base64}},{text:t.text}] : [{text:t.text}]
